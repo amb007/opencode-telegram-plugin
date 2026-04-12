@@ -5,6 +5,7 @@ import { getChatState, type CavemanLevel } from "../state/store.js";
 import { safeSend } from "../utils/safeSend.js";
 import { escapeHtml } from "../utils/format.js";
 import { executeShell } from "./commands.js";
+import { logDebug } from "../utils/debug.js";
 
 // ---------------------------------------------------------------------------
 // Caveman prompts — match commands.ts CAVEMAN_PROMPTS
@@ -109,7 +110,9 @@ function extractSdkError(err: unknown): string {
 async function tryAutoAttach(chatId: number): Promise<string | null> {
   try {
     const result = await getClient().session.list();
-    if (result.error || !result.data || result.data.length === 0) return null;
+    if (result.error || !result.data || result.data.length === 0) {
+      return null;
+    }
 
     const latest = [...result.data].sort(
       (a, b) => ((b as any).time?.updated ?? (b as any).time?.created ?? 0) - ((a as any).time?.updated ?? (a as any).time?.created ?? 0),
@@ -117,7 +120,7 @@ async function tryAutoAttach(chatId: number): Promise<string | null> {
 
     attachSession(chatId, latest.id);
     return latest.id;
-  } catch {
+  } catch (err) {
     return null;
   }
 }
@@ -292,19 +295,101 @@ export async function handleTextMessage(ctx: Context): Promise<void> {
   // Caveman: prepend instruction to user text only — no system parts, TUI stays clean
   const cavemanPrefix = chatState.caveman !== "off" ? CAVEMAN_PROMPTS[chatState.caveman] + "\n\n" : "";
 
+  // Select model: user-selected > session's last message > default > error
+  let modelToUse = chatState.selectedModel;
+
+  // Try to get session's model from last message (user or assistant)
+  if (!modelToUse && capturedSessionId) {
+    try {
+      const result = await getClient().session.messages({
+        sessionID: capturedSessionId,
+        limit: 10,
+      });
+      const messages = (result.data as any) ?? [];
+      logDebug(`Session ${capturedSessionId}: ${messages.length} messages`);
+      for (const msg of messages) {
+        const info = msg?.info;
+        logDebug(`Message role=${info?.role} model=${JSON.stringify(info?.model)} providerID=${info?.providerID} modelID=${info?.modelID}`);
+        if (!info) continue;
+        if (info.role === "user" && info.model?.providerID && info.model?.modelID) {
+          modelToUse = {
+            providerID: info.model.providerID,
+            modelID: info.model.modelID,
+            displayName: `${info.model.providerID}/${info.model.modelID}`,
+          };
+          chatState.selectedModel = modelToUse;
+          logDebug(`Found user model: ${modelToUse.displayName}`);
+          break;
+        }
+        if (info.role === "assistant" && info.providerID && info.modelID) {
+          modelToUse = {
+            providerID: info.providerID,
+            modelID: info.modelID,
+            displayName: `${info.providerID}/${info.modelID}`,
+          };
+          chatState.selectedModel = modelToUse;
+          logDebug(`Found assistant model: ${modelToUse.displayName}`);
+          break;
+        }
+      }
+      if (!modelToUse) {
+        logDebug(`No model found in messages for session ${capturedSessionId}`);
+      }
+    } catch (err) {
+      logDebug(`Error fetching messages for ${capturedSessionId}: ${err}`);
+    }
+  }
+
+  // Fall back to default model from config
+  if (!modelToUse) {
+    try {
+      const result = await getClient().config.get();
+      const cfg = result.data as any;
+      const defaultModelStr = cfg?.model;
+      if (defaultModelStr && typeof defaultModelStr === "string" && defaultModelStr.includes("/")) {
+        const [providerID, modelID] = defaultModelStr.split("/", 2);
+        const providersResult = await getClient().config.providers();
+        const providers = (providersResult.data as any)?.providers ?? [];
+        const provider = providers.find((p: any) => p.id === providerID);
+        const modelExists = provider && provider.models && modelID in provider.models;
+        if (modelExists) {
+          const model = provider.models[modelID];
+          modelToUse = {
+            providerID,
+            modelID,
+            displayName: model.name || `${providerID}/${modelID}`,
+          };
+          chatState.selectedModel = modelToUse;
+        }
+      }
+    } catch {
+      // Silently fail - will show error below if still no model
+    }
+  }
+
+  // If still no valid model, show error and abort
+  if (!modelToUse) {
+    await safeSend(() =>
+      ctx.reply(
+        `⚠️ <b>No model available.</b>\n\n` +
+        `Configure a default model in OpenCode, or set one with <code>/model provider/id</code>.`,
+        { parse_mode: "HTML" },
+      ),
+    );
+    return;
+  }
+
   try {
     // Fire-and-forget — response streams via event hooks, not here.
     // Check for SDK-level errors (ThrowOnError=false returns { error }).
     void getClient()
       .session.prompt({
         sessionID: capturedSessionId,
-        parts: [{ type: "text" as const, text: cavemanPrefix + text }],
-        ...(chatState.selectedModel ? {
-          model: {
-            providerID: chatState.selectedModel.providerID,
-            modelID: chatState.selectedModel.modelID,
-          },
-        } : {}),
+parts: [{ type: "text" as const, text: cavemanPrefix + text }],
+  model: {
+    providerID: modelToUse.providerID,
+    modelID: modelToUse.modelID,
+  },
       })
       .then(async (result: any) => {
         if (result?.error) {

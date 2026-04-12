@@ -10,6 +10,11 @@ export interface HookContext {
   editIntervalMs: number;
 }
 
+// Deduplication for idle messages - prevent double "⏸ idle" notifications
+// Key: sessionID, Value: timestamp of last idle message sent
+const lastIdleTimestamps = new Map<string, number>();
+const IDLE_DEDUP_MS = 5000; // 5 second cooldown between idle messages
+
 /** Returns all chat IDs whose active session matches `sessionID` (any mode). */
 function matchingChatIds(sessionID: string): number[] {
   return getAllChatIds().filter(
@@ -29,11 +34,7 @@ function attachedChatIds(sessionID: string): number[] {
 async function finalizeAndCleanup(chatId: number, api: Api<RawApi>): Promise<void> {
   await gracefulFinalizeStream(chatId);
   cleanupChatStream(chatId);
-  await safeSend(() =>
-    api.sendMessage(chatId, "⏸ <i>idle</i>", {
-      parse_mode: "HTML",
-    }),
-  );
+  
 }
 
 export function handleSessionCreated(
@@ -66,13 +67,31 @@ export function handleSessionIdle(
   },
   ctx: HookContext,
 ): void {
+  // DEBUG console.log("[DEBUG] handleSessionIdle received for session:", event.properties.sessionID);
   const { sessionID } = event.properties;
   const { api } = ctx;
 
-  for (const chatId of matchingChatIds(sessionID)) {
+  // Deduplication: skip if we already sent idle for this session recently
+  const now = Date.now();
+  const lastIdle = lastIdleTimestamps.get(sessionID);
+  if (lastIdle && now - lastIdle < IDLE_DEDUP_MS) {
+    return; // Too soon, likely a duplicate event
+  }
+  lastIdleTimestamps.set(sessionID, now);
+
+  for (const chatId of attachedChatIds(sessionID)) {
     // Gracefully finalize any active stream (does final edit with latest text)
     // then clean up. finalizeAndCleanup is async — fire-and-forget.
     void finalizeAndCleanup(chatId, api);
+
+    // Send idle notification
+    void safeSend(() =>
+      api.sendMessage(
+        chatId,
+        `⏸ Session idle`,
+        { parse_mode: "HTML" },
+      ),
+    );
   }
 }
 
@@ -110,15 +129,20 @@ export function handleSessionStatus(
   },
   ctx: HookContext,
 ): void {
+  // DEBUG console.log("[DEBUG] handleSessionStatus:", event.properties);
   const { sessionID, status } = event.properties;
   const { api } = ctx;
 
   // Skip empty, whitespace-only, or missing status strings to avoid noise
   if (typeof status !== "string" || !status.trim()) return;
 
+  // Skip "idle" status - it's handled by handleSessionIdle to avoid duplicates
+  const lowerStatus = status.toLowerCase();
+  if (lowerStatus.includes("idle") || lowerStatus.includes("pause")) return;
+
   // Only surface meaningful status changes — skip verbose intermediate states
-  const notable = ["thinking", "planning", "waiting", "error", "done", "complete", "idle"];
-  if (!notable.some((s) => status.toLowerCase().includes(s))) return;
+  const notable = ["thinking", "planning", "waiting", "error", "done", "complete"];
+  if (!notable.some((s) => lowerStatus.includes(s))) return;
 
   for (const chatId of attachedChatIds(sessionID)) {
     void safeSend(() =>
@@ -127,4 +151,9 @@ export function handleSessionStatus(
       }),
     );
   }
+}
+
+/** Clear the idle timestamp cache - used for testing. */
+export function clearIdleTimestamps(): void {
+  lastIdleTimestamps.clear();
 }

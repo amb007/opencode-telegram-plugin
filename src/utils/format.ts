@@ -23,12 +23,26 @@ export function escapeHtml(text: string): string {
  *  5. Collect adjacent blockquote lines
  *  6. Restore code placeholders as <pre>/<code>
  */
+import { logDebug } from "./debug.js";
+const DEBUG_ENABLED = process.env.TELEGRAM_PLUGIN_DEBUG === "true";
+const dbg = (msg: string) => logDebug(msg);
+
 export function markdownToTelegramHtml(md: string): string {
+  if (!md) return "";
+  if (DEBUG_ENABLED) dbg("[DEBUG] markdownToTelegramHtml input: " + md.substring(0,50));
   const codeBlocks: string[] = [];
   const inlineCodes: string[] = [];
 
-  // Step 1a: Extract fenced code blocks (``` lang \n code \n ```)
-  let text = md.replace(
+  // Step 1a: Strip thinking tags BEFORE extracting code (thinking may be inside backticks)
+  const hasClosingTag = new RegExp("</think>").test(md);
+  let text = md.replace(new RegExp("<think>[\\s\\S]*?</think>", "gi"), "");
+  if (!hasClosingTag) {
+    text = text.replace(new RegExp("<think>.*$", "gm"), "");
+  }
+  if (DEBUG_ENABLED) dbg("[DEBUG] after thinking strip, text:" + text?.substring(0,80));
+
+  // Step 1b: Extract fenced code blocks (``` lang \n code \n ```)
+  text = text.replace(
     /```([^\n]*)\n([\s\S]*?)```/g,
     (_match, _lang: string, code: string) => {
       const idx = codeBlocks.length;
@@ -37,12 +51,17 @@ export function markdownToTelegramHtml(md: string): string {
     },
   );
 
-  // Step 1b: Extract inline code (` code `)
+  // Step 1c: Extract inline code (` code `), skip if contains thinking content
   text = text.replace(/`([^`]+)`/g, (_match, code: string) => {
+    if (code.includes("<think>") || code.includes("</think>")) {
+      return "";
+    }
     const idx = inlineCodes.length;
     inlineCodes.push(code);
     return `\x00INLINE_${idx}\x00`;
   });
+  if (DEBUG_ENABLED) dbg("[DEBUG] after code extraction, text:" + text?.substring(0,80));
+  if (DEBUG_ENABLED) dbg("[DEBUG] after strip, text length:" + text.length + " text:" + text?.substring(0,50));
 
   // Step 2: Escape HTML entities in the remaining text
   text = escapeHtml(text);
@@ -104,6 +123,7 @@ export function markdownToTelegramHtml(md: string): string {
     return `<code>${escapeHtml(raw)}</code>`;
   });
 
+  if (DEBUG_ENABLED) dbg("[DEBUG] markdownToTelegramHtml output: " + text?.substring(0,100));
   return text;
 }
 

@@ -40,6 +40,7 @@ export interface ChatState {
   stream: StreamTracker;
   pendingPermissions: Map<string, PendingPermission>;
   typingStop: (() => void) | null;
+  reasoningMessages: Set<number>; // Track reasoning message IDs to prevent deletion
 }
 
 export interface CallbackEntry {
@@ -74,12 +75,13 @@ function makeDefaultChatState(chatId: number): ChatState {
     attachedSessionId: null,
     independentSessionId: null,
     selectedModel: null,
-    effort: "high",
-    showThinking: false,
-    caveman: "off",
+effort: "high",
+  showThinking: false,
+    caveman: "full",
     stream: makeDefaultStream(),
     pendingPermissions: new Map(),
     typingStop: null,
+    reasoningMessages: new Set(),
   };
 }
 

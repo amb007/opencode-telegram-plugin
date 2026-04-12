@@ -12,6 +12,7 @@ import {
 import { setMapping } from "../state/mapping.js";
 import { safeSend } from "../utils/safeSend.js";
 import { escapeHtml } from "../utils/format.js";
+import { logDebug } from "../utils/debug.js";
 
 // ---------------------------------------------------------------------------
 // Shared constants
@@ -49,6 +50,27 @@ interface MessagePart {
   type: string;
   text?: string;
   [key: string]: unknown;
+}
+
+interface ProviderModel {
+  name?: string;
+  [key: string]: unknown;
+}
+
+interface ProviderConfig {
+  id: string;
+  name?: string;
+  models: Record<string, ProviderModel>;
+}
+
+interface MessagePartWithText {
+  type: string;
+  text?: string;
+}
+
+interface MessageWithParts {
+  info: { role: string };
+  parts: MessagePartWithText[];
 }
 
 interface OpenCodeCommand {
@@ -164,35 +186,57 @@ function buildSessionKeyboard(sessions: V2Session[]): InlineKeyboard {
 }
 
 /**
- * Auto-select the default model configured in OpenCode, or warn if none is set.
+ * Auto-select model: session messages > default config > warn.
  */
 export async function warnIfNoModel(ctx: Context, chatId: number): Promise<void> {
   const state = getChatState(chatId);
-  if (!state.selectedModel) {
+  if (state.selectedModel) return;
+
+  const sessionId = getActiveSessionId(chatId);
+
+  // Try to get model from session messages first
+  if (sessionId) {
     try {
-      const result = await getClient().config.get();
-      const cfg = result.data as any;
-      const defaultModelStr = cfg?.model; // e.g. "opencode/qwen3.6-plus-free"
+      const result = await getClient().session.messages({
+        sessionID: sessionId,
+        limit: 10,
+      });
+      const messages = (result.data as any) ?? [];
+      logDebug(`warnIfNoModel: ${messages.length} messages in session ${sessionId}`);
 
-      if (defaultModelStr && typeof defaultModelStr === "string" && defaultModelStr.includes("/")) {
-        const [providerID, modelID] = defaultModelStr.split("/", 2);
+      for (const msg of messages) {
+        const info = msg?.info;
+        if (!info) continue;
 
-        // Verify the provider/model exists
-        const providersResult = await getClient().config.providers();
-        const providers = (providersResult.data as any)?.providers ?? [];
-        const provider = providers.find((p: any) => p.id === providerID);
-        const modelExists = provider && provider.models && modelID in provider.models;
-
-        if (modelExists) {
-          const model = provider.models[modelID];
-          state.selectedModel = {
-            providerID,
-            modelID,
-            displayName: model.name || `${providerID}/${modelID}`,
+        if (info.role === "user" && info.model?.providerID && info.model?.modelID) {
+          const selectedModel = {
+            providerID: info.model.providerID,
+            modelID: info.model.modelID,
+            displayName: `${info.model.providerID}/${info.model.modelID}`,
           };
+          state.selectedModel = selectedModel;
+          logDebug(`Selected user model from session: ${selectedModel.displayName}`);
           await safeSend(() =>
             ctx.reply(
-              `✅ Auto-selected default model: <b>${escapeHtml(state.selectedModel.displayName)}</b>\n\n` +
+              `✅ Auto-selected session model: <b>${escapeHtml(selectedModel.displayName)}</b>\n\n` +
+              `Use <code>/model provider/id</code> to change.`,
+              { parse_mode: "HTML" },
+            ),
+          );
+          return;
+        }
+
+        if (info.role === "assistant" && info.providerID && info.modelID) {
+          const selectedModel = {
+            providerID: info.providerID,
+            modelID: info.modelID,
+            displayName: `${info.providerID}/${info.modelID}`,
+          };
+          state.selectedModel = selectedModel;
+          logDebug(`Selected assistant model from session: ${selectedModel.displayName}`);
+          await safeSend(() =>
+            ctx.reply(
+              `✅ Auto-selected session model: <b>${escapeHtml(selectedModel.displayName)}</b>\n\n` +
               `Use <code>/model provider/id</code> to change.`,
               { parse_mode: "HTML" },
             ),
@@ -200,18 +244,54 @@ export async function warnIfNoModel(ctx: Context, chatId: number): Promise<void>
           return;
         }
       }
-    } catch {
-      // Fall through to warning
+      logDebug(`No model found in session messages`);
+    } catch (err) {
+      logDebug(`Error getting session messages: ${err}`);
     }
-
-    await safeSend(() =>
-      ctx.reply(
-        `⚠️ <b>No model set for this chat.</b>\n\n` +
-        `Use <code>/model provider/id</code> to set a model before sending prompts.`,
-        { parse_mode: "HTML" },
-      ),
-    );
   }
+
+  // Fall back to default model
+  try {
+    const result = await getClient().config.get();
+    const cfg = result.data as any;
+    const defaultModelStr = cfg?.model;
+
+    if (defaultModelStr && typeof defaultModelStr === "string" && defaultModelStr.includes("/")) {
+      const [providerID, modelID] = defaultModelStr.split("/", 2);
+      const providersResult = await getClient().config.providers();
+      const providers = (providersResult.data as any)?.providers ?? [];
+      const provider = providers.find((p: any) => p.id === providerID);
+      const modelExists = provider && provider.models && modelID in provider.models;
+
+      if (modelExists) {
+        const model = provider.models[modelID];
+        const selectedModel = {
+          providerID,
+          modelID,
+          displayName: model.name || `${providerID}/${modelID}`,
+        };
+        state.selectedModel = selectedModel;
+        await safeSend(() =>
+          ctx.reply(
+            `✅ Auto-selected default model: <b>${escapeHtml(selectedModel.displayName)}</b>\n\n` +
+            `Use <code>/model provider/id</code> to change.`,
+            { parse_mode: "HTML" },
+          ),
+        );
+        return;
+      }
+    }
+  } catch {
+    // Fall through to warning
+  }
+
+  await safeSend(() =>
+    ctx.reply(
+      `⚠️ <b>No model set for this chat.</b>\n\n` +
+      `Use <code>/model provider/id</code> to set a model before sending prompts.`,
+      { parse_mode: "HTML" },
+    ),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -254,14 +334,21 @@ export async function startCommand(ctx: Context): Promise<void> {
       return;
     }
     const sessions = result.data;
-    if (!sessions || sessions.length === 0) return;
+    if (!sessions || sessions.length === 0) {
+      return;
+    }
 
-    const latest = sortedSessions(sessions as V2Session[], 1)[0]!;
-    attachSession(chatId, latest.id);
+    // Check if TUI has an active session tracked
+    const tuiSessionId = (globalThis as any).__TELEGRAM_TUI_SESSION_ID__;
+    const targetSession = tuiSessionId 
+      ? (sessions as V2Session[]).find(s => s.id === tuiSessionId)
+      : sortedSessions(sessions as V2Session[], 1)[0]!;
+    const sessionToAttach = targetSession || sortedSessions(sessions as V2Session[], 1)[0]!;
+    attachSession(chatId, sessionToAttach.id);
 
     await safeSend(() =>
       ctx.reply(
-        `✅ Auto-attached: <b>${escapeHtml(latest.title || "Untitled")}</b>`,
+        `✅ Auto-attached: <b>${escapeHtml(sessionToAttach.title || "Untitled")}</b>`,
         { parse_mode: "HTML" },
       ),
     );
@@ -584,14 +671,15 @@ export async function modelCommand(ctx: Context): Promise<void> {
     // Build per-provider blocks with models sorted alphabetically by name
     const blocks: string[] = [];
     for (const provider of sorted) {
-      const modelEntries = Object.entries(provider.models ?? {});
+      const typedProvider = provider as ProviderConfig;
+      const modelEntries = Object.entries(typedProvider.models ?? {});
       if (modelEntries.length === 0) continue;
 
       const modelLines = modelEntries
-        .sort(([, a], [, b]) => (a.name ?? "").localeCompare(b.name ?? ""))
+        .sort(([, a], [, b]) => ((a as ProviderModel).name ?? "").localeCompare((b as ProviderModel).name ?? ""))
         .map(
           ([id, model]) =>
-            `  • <code>${escapeHtml(id)}</code> — ${escapeHtml(model.name ?? id)}`,
+            ` • <code>${escapeHtml(id)}</code> — ${escapeHtml((model as ProviderModel).name ?? id)}`,
         );
 
       blocks.push(
@@ -1064,11 +1152,12 @@ export async function messagesCommand(ctx: Context): Promise<void> {
       return;
     }
 
-    const lines = (messages as any[]).map((m) => {
+    const typedMessages = messages as unknown[] as MessageWithParts[];
+    const lines = typedMessages.map((m) => {
       const role = m.info.role === "user" ? "👤" : "🤖";
       const textParts = m.parts
-        .filter((p) => p.type === "text" && p.text)
-        .map((p) => p.text!);
+        .filter((p: MessagePartWithText) => p.type === "text" && p.text)
+        .map((p: MessagePartWithText) => p.text!);
       const preview = textParts.join(" ").slice(0, 200);
       return `${role} <b>${escapeHtml(m.info.role)}</b>\n${escapeHtml(preview)}${preview.length >= 200 ? "…" : ""}`;
     });

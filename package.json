@@ -6,6 +6,7 @@
   "main": "./src/index.ts",
   "files": [
     "src/",
+    "tests/",
     "LICENSE",
     "README.md"
   ],
@@ -24,6 +25,13 @@
     "url": "https://github.com/marco-jardim/opencode-telegram-plugin.git"
   },
   "author": "marco-jardim",
+  "scripts": {
+    "test": "npx vitest run",
+    "test:watch": "npx vitest",
+    "test:ui": "vitest --ui",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
   "dependencies": {
     "grammy": "^1.35.0",
     "@grammyjs/auto-retry": "^2.0.0"
@@ -31,5 +39,10 @@
   "peerDependencies": {
     "@opencode-ai/plugin": ">=1.0.0",
     "@opencode-ai/sdk": ">=1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.2",
+    "typescript": "^5.5.0",
+    "vitest": "^2.1.0"
   }
 }

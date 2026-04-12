@@ -8,6 +8,42 @@ import { markdownToTelegramHtml, stripHtml } from "../utils/format.js";
 import { chunkMessage } from "../utils/chunk.js";
 import { safeSend } from "../utils/safeSend.js";
 import { startTyping } from "../utils/typing.js";
+import { logDebug } from "../utils/debug.js";
+
+// Model-specific thinking patterns - must match start and end pairs
+interface ThinkingPattern {
+  start: RegExp;
+  end: RegExp;
+  name: string;
+}
+
+const THINKING_PATTERNS: ThinkingPattern[] = [
+  { start: /<thinking>/i, end: /<\/thinking>/i, name: "xml" },
+  { start: /<thinking>/i, end: /\x00/, name: "minimax-start" },
+  { start: /<a class="thinking">/i, end: /<\/a>/i, name: "kimi-class" },
+  { start: /```thinking\n/, end: /```/, name: "kimi-fenced" },
+  { start: /\n  thinking\n|\r\n  thinking\r\n/, end: /\n/, name: "kimi-indented" },
+  { start: /CAVEMAN MODE/, end: /CAVEMAN MODE/, name: "caveman" },
+];
+
+function containsThinking(text: string): boolean {
+  if (!text) return false;
+  // Check explicit patterns
+  for (const pattern of THINKING_PATTERNS) {
+    const startIdx = text.search(pattern.start);
+    if (startIdx !== -1) {
+      const afterStart = text.slice(startIdx);
+      if (pattern.end.test(afterStart)) {
+        return true;
+      }
+    }
+  }
+  // Fallback: any thinking tag → likely reasoning
+  if (text.includes("</think>") || text.includes("<think>")) {
+    return true;
+  }
+  return false;
+}
 
 export interface HookContext {
   api: Api<RawApi>;
@@ -134,12 +170,28 @@ export function handlePartDelta(
   const fullText = appendDelta(partID, delta);
   if (!fullText.trim()) return;
 
+  // Check if any attached chat has thinking disabled
+  let shouldSkip = false;
+  for (const chatId of getAllChatIds()) {
+    if (getActiveSessionId(chatId) !== sessionID) continue;
+    const chatState = getChatState(chatId);
+    const hasThinking = containsThinking(fullText);
+    logDebug(`handlePartDelta: chat=${chatId} showThinking=${chatState.showThinking} hasThinking=${hasThinking} textPreview=${fullText.substring(0, 80).replace(/\n/g, '\\n')}`);
+    if (!chatState.showThinking && hasThinking) {
+      shouldSkip = true;
+      break;
+    }
+  }
+  if (shouldSkip) return;
+
   const { api, editIntervalMs } = ctx;
   const html = markdownToTelegramHtml(fullText);
 
   for (const chatId of getAllChatIds()) {
     if (getActiveSessionId(chatId) !== sessionID) continue;
-    updateChatStream(chatId, html, fullText, false, api, editIntervalMs, partID, messageID, "text");
+    const sctx = chatStreamCtx.get(chatId);
+    const partType = sctx?.partType ?? "text";
+    updateChatStream(chatId, html, fullText, false, api, editIntervalMs, partID, messageID, partType);
   }
 }
 
@@ -175,6 +227,14 @@ export function handlePartUpdated(
       if (!chatState.showThinking) return;
     }
 
+  // For text parts containing thinking content, check if showThinking is enabled
+  if (part.type === "text") {
+    const chatState = getChatState(chatId);
+    if (!chatState.showThinking && containsThinking(rawText)) {
+      return;
+    }
+  }
+
     updateChatStream(chatId, html, rawText, isFinal, api, editIntervalMs, partID, part.messageID, part.type as "text" | "reasoning");
   }
 
@@ -201,9 +261,22 @@ function updateChatStream(
   let sctx = chatStreamCtx.get(chatId);
 
   // ── Different assistant message: finalize and start fresh ──
-  if (sctx && sctx.messageID !== messageID) {
+  logDebug(`updateChatStream: checking messageID change: new=${messageID} old=${sctx?.messageID} partType=${partType}`);
+  if (sctx && sctx.messageID !== messageID && sctx.partType !== "reasoning") {
+    logDebug(`updateChatStream: new messageID=${messageID} old=${sctx.messageID} partType=${sctx.partType} - finalizing old`);
     void finalizeThenStartNew(chatId, sctx, html, rawText, isFinal, api, editIntervalMs, partId, messageID, partType);
     return;
+  }
+  // If old stream is reasoning, just start new stream without finalizing
+  if (sctx && sctx.messageID !== messageID && sctx.partType === "reasoning") {
+    logDebug(`updateChatStream: new messageID=${messageID} old=${sctx.messageID} partType=reasoning - keeping old, starting new`);
+    // Stop old timer but keep stream alive
+    if (sctx.editTimer) {
+      clearInterval(sctx.editTimer);
+      sctx.editTimer = null;
+    }
+    chatStreamCtx.delete(chatId);
+    // Fall through to create new stream
   }
 
   if (!sctx) {
@@ -230,6 +303,10 @@ function updateChatStream(
   sctx.partIds.add(partId);
   sctx.latestRawText = rawText;
   sctx.latestHtml = html;
+  // Keep reasoning type if any part is reasoning (reasoning takes precedence)
+  if (partType === "reasoning") {
+    sctx.partType = "reasoning";
+  }
   if (isFinal) {
     sctx.isFinal = true;
     void doFinalEdit(chatId, sctx);
@@ -268,6 +345,7 @@ async function finalizeThenStartNew(
   }
 
   // Do final edit on old message
+  logDebug(`finalizeThenStartNew: oldSctx.partType=${oldSctx.partType} chatState.stream.messageId=${getChatState(chatId).stream.messageId}`);
   if (isActive(chatId, oldSctx)) {
     const chatState = getChatState(chatId);
     if (
@@ -335,6 +413,12 @@ async function sendInitialMessage(chatId: number, sctx: ChatStreamCtx): Promise<
   let sentMsg: Awaited<ReturnType<typeof sctx.api.sendMessage>> | null = null;
   try {
     sentMsg = await sctx.api.sendMessage(chatId, chunks[0], { parse_mode: "HTML" });
+    logDebug(`sendInitialMessage: partType=${sctx.partType} sentMsg=${JSON.stringify(sentMsg)} message_id=${sentMsg?.message_id}`);
+    // Track reasoning messages to prevent deletion
+    if (sctx.partType === "reasoning" && sentMsg?.message_id) {
+      chatState.reasoningMessages.add(sentMsg.message_id);
+      logDebug(`Tracking reasoning message ${sentMsg.message_id}`);
+    }
   } catch {
     // Fallback to plain text
     try {
@@ -447,14 +531,23 @@ async function doEdit(chatId: number, sctx: ChatStreamCtx): Promise<void> {
       }
     }
 
-    // Delete stale overflow messages
+  // Delete stale overflow messages only if part type matches
+  logDebug(`doEdit overflow: partType=${sctx.partType} chunks=${chatState.stream.chunks.length} editChunks=${editChunks.length}`);
+  if (sctx.partType !== "reasoning") {
     const excessStart = editChunks.length - 1;
     if (excessStart < chatState.stream.chunks.length) {
+      logDebug(`doEdit deleting ${chatState.stream.chunks.length - excessStart} overflow chunks`);
       for (let j = chatState.stream.chunks.length - 1; j >= excessStart; j--) {
-        void safeSend(() => sctx.api.deleteMessage(chatId, chatState.stream.chunks[j]));
+        const msgId = chatState.stream.chunks[j];
+        if (!chatState.reasoningMessages.has(msgId)) {
+          void safeSend(() => sctx.api.deleteMessage(chatId, msgId));
+        } else {
+          logDebug(`Skipping deletion of reasoning message ${msgId}`);
+        }
       }
       chatState.stream.chunks.length = Math.max(excessStart, 0);
     }
+  }
   } finally {
     sctx.editing = false;
   }

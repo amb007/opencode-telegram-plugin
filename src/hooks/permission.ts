@@ -1,5 +1,7 @@
 import type { Api, RawApi } from "grammy";
 import { InlineKeyboard } from "grammy";
+import { logDebug } from "../utils/debug.js";
+const dbg = (...args: unknown[]) => logDebug(args.map(a => String(a)).join(" "));
 import {
   getAllChatIds,
   getChatState,
@@ -70,16 +72,27 @@ interface PermissionDisplay {
 function normalizePermission(
   props: PermissionAskedEvent["properties"] | PermissionUpdatedEvent["properties"],
 ): PermissionDisplay {
+  dbg("[DEBUG] normalizePermission props:", JSON.stringify(props, null, 2).substring(0,500));
   const permissionId = props.id;
   const sessionID = props.sessionID;
 
-  // Tool name: prefer "tool" field (asked event), fall back to "title" (updated event)
-  const toolName =
-    ("tool" in props && typeof props.tool === "string" && props.tool)
-      ? props.tool
-      : ("title" in props && typeof props.title === "string" && props.title)
-        ? props.title
-        : "unknown";
+  let toolName = "unknown";
+  if ("permission" in props && typeof props.permission === "string" && props.permission) {
+    toolName = props.permission;
+  } else if ("tool" in props && typeof props.tool === "string" && props.tool) {
+    toolName = props.tool;
+  } else if ("name" in props && typeof props.name === "string" && props.name) {
+    toolName = props.name;
+  } else if ("title" in props && typeof props.title === "string" && props.title) {
+    toolName = props.title;
+  } else if ("type" in props && typeof props.type === "string" && props.type) {
+    toolName = props.type;
+  } else if ("metadata" in props && props.metadata && typeof props.metadata === "object") {
+    const meta = props.metadata as Record<string, unknown>;
+    if (typeof meta.tool === "string") toolName = meta.tool;
+    else if (typeof meta.name === "string") toolName = meta.name;
+    else if (typeof meta.command === "string") toolName = meta.command;
+  }
 
   // Description: prefer "description" field, then build from metadata
   let description = "";
@@ -137,6 +150,7 @@ function sendPermissionMessage(
   display: PermissionDisplay,
   api: Api<RawApi>,
 ): void {
+  // DEBUG console.log("[DEBUG] sendPermissionMessage:", JSON.stringify(display));
   const { permissionId, sessionID, toolName, description } = display;
 
   // Skip if we already sent this permission
@@ -174,11 +188,13 @@ function sendPermissionMessage(
       .text("✅ Always", alwaysKey)
       .text("❌ Deny", denyKey);
 
-    const messageText =
-      `🔐 <b>${escapeHtml(toolName)}</b>\n` +
-      escapeHtml(description);
+const messageText =
+  `🔐 <b>${escapeHtml(toolName)}</b>\n` +
+  escapeHtml(description);
 
-    void (async () => {
+dbg("[DEBUG] Permission message:", "toolName=", toolName, "description=", description?.substring(0,100));
+
+void (async () => {
       const result = await safeSend(() =>
         api.sendMessage(chatId, messageText, {
           parse_mode: "HTML",

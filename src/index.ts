@@ -332,23 +332,23 @@ export const TelegramPlugin: Plugin = async (ctx) => {
           handlePartDelta(event as PartDeltaEvent, hookCtx);
           break;
 
-        // ── Part updated: full snapshot of a single part ──────────────
-        case "message.part.updated": {
-          const partEvent = event as PartUpdatedEvent;
-          const partType = partEvent.properties?.part?.type;
+    // ── Part updated: full snapshot of a single part ──────────────
+    case "message.part.updated": {
+      const partEvent = event as PartUpdatedEvent;
+      const part = partEvent.properties?.part;
 
-          if (partType === "tool") {
-            // Route tool parts to the tool handler for rich status display
-            handleToolPartUpdated(
-              partEvent as Parameters<typeof handleToolPartUpdated>[0],
-              hookCtx,
-            );
-          } else {
-            // Text and other parts go to the message streamer
-            handlePartUpdated(partEvent, hookCtx);
-          }
-          break;
-        }
+      if (part?.type === "tool" && "tool" in part && "state" in part) {
+        // Route tool parts to the tool handler for rich status display
+        handleToolPartUpdated(
+          partEvent as unknown as Parameters<typeof handleToolPartUpdated>[0],
+          hookCtx,
+        );
+      } else {
+        // Text and other parts go to the message streamer
+        handlePartUpdated(partEvent, hookCtx);
+      }
+      break;
+    }
 
         // ── message.updated: metadata — track assistant message IDs
         case "message.updated":
@@ -411,15 +411,22 @@ export const TelegramPlugin: Plugin = async (ctx) => {
           );
           break;
 
-        case "file.edited":
-          handleFileEdited(
-            event as Parameters<typeof handleFileEdited>[0],
-            hookCtx,
-          );
-          break;
+      case "file.edited":
+        handleFileEdited(
+          event as Parameters<typeof handleFileEdited>[0],
+          hookCtx,
+        );
+        break;
 
-        default:
-          break;
+      case "tui.session.select":
+        // Track TUI's active session for auto-attach
+        if ((event as any).properties?.sessionID) {
+          (globalThis as any).__TELEGRAM_TUI_SESSION_ID__ = (event as any).properties.sessionID;
+        }
+        break;
+
+      default:
+        break;
       }
     },
   };
