@@ -21,6 +21,7 @@ import {
   type PartUpdatedEvent,
   type PartDeltaEvent,
 } from "./hooks/message.js";
+import { logDebug } from "./utils/debug.js";
 import {
   handleSessionCreated,
   handleSessionIdle,
@@ -153,6 +154,8 @@ function handleTelegramCommand(args: string | undefined): string {
 export const TelegramPlugin: Plugin = async (ctx) => {
   const { client, directory, serverUrl } = ctx;
 
+  logDebug("TelegramPlugin: loading, directory=" + directory);
+
   // ── Create v2 SDK client (flat params, agent optional on shell) ─────────
   // IMPORTANT: OpenCode's server does NOT listen on a TCP port.  The v1
   // client injected via ctx.client uses a custom `fetch` that calls
@@ -259,11 +262,11 @@ export const TelegramPlugin: Plugin = async (ctx) => {
     return {};
   }
 
-  // ── Hook context (shared by all event-driven hooks) ───────────────────
-  const hookCtx: HookContext = {
-    api: bot.api,
-    editIntervalMs: config.editIntervalMs,
-  };
+// ── Hook context (shared by all event-driven hooks) ───────────────────
+const hookCtx: HookContext = {
+  api: bot.api,
+  editIntervalMs: config.editIntervalMs,
+};
 
   // ── Start polling ─────────────────────────────────────────────────────
   void bot.start({
@@ -432,4 +435,4 @@ export const TelegramPlugin: Plugin = async (ctx) => {
   };
 };
 
-export default TelegramPlugin;
+export default { id: "@tormentalabs/opencode-telegram-plugin", server: TelegramPlugin };

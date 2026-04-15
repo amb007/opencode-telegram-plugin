@@ -2,11 +2,11 @@
 
 ## Overview
 
-**Package**: `@tormentalabs/opencode-telegram-plugin` v0.3.0  
-**Purpose**: Telegram bot plugin for [OpenCode](https://opencode.ai) — remote control and independent sessions from your phone  
-**License**: GPL-3.0-or-later  
-**Author**: marco-jardim  
-**Runtime**: Node.js / Bun (ESM)  
+**Package**: `@tormentalabs/opencode-telegram-plugin` v0.4.0
+**Purpose**: Telegram bot plugin for [OpenCode](https://opencode.ai) — remote control and independent sessions from your phone
+**License**: GPL-3.0-or-later
+**Author**: marco-jardim
+**Runtime**: Node.js / Bun (ESM)
 **Repository**: https://github.com/marco-jardim/opencode-telegram-plugin
 
 ---
@@ -36,6 +36,36 @@ This plugin embeds a Telegram bot inside OpenCode (an AI coding assistant). It l
 ---
 
 ## Architecture
+
+### TUI vs Telegram Sessions
+
+**Important distinction**: TUI (Terminal UI) and Telegram operate as **separate clients** talking to the same OpenCode server:
+
+- **TUI**: Direct OpenCode interface, messages bypass this plugin entirely
+- **Telegram**: Goes through this plugin's `handleTextMessage` handler
+
+**Key implications:**
+1. Plugin can **only see Telegram messages**, not TUI activity
+2. Sessions are **independently attached** — TUI and Telegram can be attached to different sessions
+3. After `/restart`, **only Telegram state resets** (in-memory), TUI continues normally
+4. `/restart` kills OpenCode → both TUI and plugin restart, but TUI's session attachment is typically restored by the wrapper
+
+**Code paths:**
+- Telegram messages → `src/handlers/messages.ts` → `handleTextMessage()`
+- TUI messages → Direct to OpenCode server (plugin not involved)
+
+### Plugin Data Flow
+
+```
+Telegram message → handleTextMessage()
+→ Check !shell prefix
+→ Check YES/NO/ALWAYS permission reply
+→ Resolve active session (auto-attach fallback)
+→ session.prompt() via SDK (fire-and-forget)
+→ Response streams back via event hooks
+```
+
+### Original Architecture Diagram
 
 ```
 ┌─────────────────────────────────────────────────────────┐
@@ -102,8 +132,8 @@ Telegram message → handleTextMessage()
 
 ```
 OpenCode event → event dispatcher (index.ts)
-  → message.part.delta    → handlePartDelta()    → stream to Telegram (throttled edits)
-  → message.part.updated  → handlePartUpdated()  → final snapshot
+  → message.part.delta    → handlePartDelta()    → accumulate only, NEVER send
+  → message.part.updated  → handlePartUpdated()  → create stream, send, start edit timer
   → permission.asked      → send inline keyboard [Approve|Always|Deny]
   → permission.updated    → (same, dual event shape support)
   → tool.execute.before   → typing indicator
@@ -327,36 +357,33 @@ AI models like Claude, OpenAI, Kimi, and others use "thinking" or "reasoning" co
 - Not affected by Telegram `/thinking` setting
 
 **Telegram**:
-- `/thinking on`: Shows thinking content stripped of tags (shows actual reasoning)
-- `/thinking off`: Hides thinking content entirely, shows only final response
-- Messages appear without `<think>` tags
+- `/thinking on`: Shows thinking content with `🧠 Thinking...` prefix, then actual reasoning text (thinking tags stripped)
+- `/thinking off`: Blocks reasoning entirely, shows only final answer
+- Thinking tags (`<think>...</think>`) are always stripped from output
+- Toggle via `/thinking`, `/thinking on`, or `/thinking off`
 
 ### Filtering Logic
 
-The plugin detects thinking in multiple places:
-1. `markdownToTelegramHtml()` — strips XML tags from content
-2. `containsThinking()` — checks for various thinking patterns
-3. `handlePartDelta()` — filters delta chunks based on `showThinking`
-4. `handlePartUpdated()` — filters final snapshots based on `showThinking`
+Thinking is filtered in two places:
 
-Pattern detection covers all known formats:
-- XML: `<thinking>`, `</thinking>`, `<think>`, `</think>`
-- Kimi backticks: ````thinking` ` ````
-- Kimi indented: lines starting with ` thinking`
-- Caveman: plain ` thinking ` strings
+1. **`markdownToTelegramHtml()`** (format.ts:36-41) — strips `<think>...</think>` blocks from content before HTML conversion. Incomplete tags (no closing `</think>`) are also stripped.
 
-### Part Type Preservation
+2. **`handlePartUpdated()`** (message.ts:266-273) — checks `chatState.showThinking` for reasoning parts. When `showThinking=false`, the entire reasoning part is blocked via `blockedMessageIds.add()`.
 
-When AI streams thinking, it may send:
+### Part Type Handling
+
+When AI streams thinking, it sends two separate parts:
 1. A reasoning part (type = "reasoning")
-2. Followed by a text part (type = "text")
+2. A text part (type = "text")
 
-**Issue**: The text part could overwrite `partType`, causing reasoning messages to be deleted incorrectly.
-
-**Fix**: 
-- Preserve `partType=reasoning` if ANY part in the stream is reasoning
-- Track reasoning message IDs in `reasoningMessages: Set<number>`
-- Skip overflow deletion for reasoning messages
+**Architecture (Delta vs Updated separation)**:
+- `handlePartDelta()`: ONLY accumulates text into `partTextAccumulator`, NEVER sends
+- `handlePartUpdated()`: Determines part type, creates stream, sends initial message, starts edit timer
+- When reasoning transitions to text (same messageID), a NEW Telegram message is sent for the text part — the reasoning message stays as-is
+- `partTypeMap: Map<string, string>` tracks `partID → "text"|"reasoning"`
+- `completedReasoningMessages: Set<string>` tracks finalized reasoning messages
+- `blockedMessageIds: Set<string>` tracks reasoning blocked by `/thinking off`
+- `recentContentMap: Map<string, string>` deduplicates by content hash to prevent duplicate sends
 
 ---
 
@@ -417,17 +444,21 @@ Each level prepends a prompt prefix to the AI request, influencing response styl
 - Skip sending if `showThinking=false`
 **Files**: `message.ts`
 
-### 3. Part Type Preservation
-**Issue**: Reasoning messages deleted when text part arrived with different messageID. `partType` overwritten by text parts.  
+### 3. Part Type Preservation & Delta/Updated Separation
+**Issue**: Reasoning messages deleted when text part arrived with different messageID. `partType` overwritten by text parts. Delta and Updated handlers both called `updateChatStream`, causing duplicates and race conditions.
 **Fix**:
-- Preserve `partType=reasoning` if any part is reasoning
-- Track reasoning message IDs in `reasoningMessages: Set<number>`
-- Skip overflow deletion for reasoning messages
-**Files**: `message.ts`, `store.ts`
+- Delta handler accumulates text only, NEVER sends or creates streams
+- Updated handler creates streams, sends initial message, starts edit timer
+- `partType` preserved per-part in `partTypeMap: Map<string, string>`
+- Text-after-reasoning detection: when `partType === "reasoning"` transitions to `"text"`, reasoning message stays as-is and a NEW message is sent for text
+- `completedReasoningMessages: Set<string>` tracks finalized reasoning messageIDs
+- `blockedMessageIds: Set<string>` tracks reasoning blocked by `/thinking off`
+- Content hash deduplication via `recentContentMap` to prevent duplicate sends
+**Files**: `message.ts`
 
 ### 4. Test Suite
-- Added 34 integration tests covering all fixes (8 test files)
-- Tests for model auto-selection, thinking patterns, part type preservation
+- 10 test files covering thinking filtering, part type preservation, model selection, streaming
+- Tests for model auto-selection, thinking patterns, part type preservation, command handling
 - **Config**: `vitest.config.ts` excludes `dist/` to prevent double-running
 - **Build**: `tsconfig.json` excludes tests from dist output (`include: ["src/**/*"]`)
 
@@ -451,7 +482,7 @@ Each level prepends a prompt prefix to the AI request, influencing response styl
 ### 3. Messages Flow to Telegram
 **File**: `src/hooks/message.ts`
 **Issue**: Messages not appearing on Telegram — thinking content stripped everything
-**Fix**: Proper thinking tag handling in `markdownToTelegramHtml()`, skip reasoning parts when `showThinking` disabled, fixed logic to not overwrite existing streams with empty placeholders
+**Fix**: Proper thinking tag handling in `markdownToTelegramHtml()`, skip reasoning parts when `showThinking` disabled, Delta/Updated separation (delta accumulates only, updated sends), prevent stream overwrites
 
 ### 4. Debug Logging Conditional
 **Files**: `src/utils/format.ts`, `src/hooks/message.ts`, `src/hooks/permission.ts`
@@ -474,7 +505,7 @@ Telegram:
 
 | Issue | Severity | Details |
 |-------|----------|---------|
-| **Test coverage** | Medium | 68 integration tests added — covers model auto-selection, thinking filtering, part type preservation |
+| **Test coverage** | Medium | 10 test files covering model auto-selection, thinking filtering, part type preservation, streaming, command handling |
 | **No TypeScript config** | Medium | No `tsconfig.json`; relies on OpenCode's build pipeline |
 | **`as any` casts** | Medium | Several SDK response handlers use `as any` (e.g., `sdkError(result as any)`) |
 | **Unbounded in-memory maps** | Low | `chatStates`, `callbackRegistry`, `sentPermissions`, `sentToolMessages`, `assistantMessageIds` grow without hard bounds (some have cleanup sweeps) |

@@ -41,6 +41,7 @@ export interface ChatState {
   pendingPermissions: Map<string, PendingPermission>;
   typingStop: (() => void) | null;
   reasoningMessages: Set<number>; // Track reasoning message IDs to prevent deletion
+  started: boolean; // Set after first /start, used for auto-restore detection
 }
 
 export interface CallbackEntry {
@@ -49,7 +50,7 @@ export interface CallbackEntry {
   expiresAt: number;
 }
 
-const DEFAULT_CALLBACK_TTL_MS = 600_000; // 10 minutes
+export const DEFAULT_CALLBACK_TTL_MS = 600_000; // 10 minutes
 const CALLBACK_KEY_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const CALLBACK_KEY_LENGTH = 6;
 
@@ -75,13 +76,14 @@ function makeDefaultChatState(chatId: number): ChatState {
     attachedSessionId: null,
     independentSessionId: null,
     selectedModel: null,
-effort: "high",
-  showThinking: false,
-    caveman: "full",
+    effort: "high",
+    showThinking: false,
+    caveman: "off",
     stream: makeDefaultStream(),
     pendingPermissions: new Map(),
     typingStop: null,
     reasoningMessages: new Set(),
+    started: false,
   };
 }
 
@@ -174,14 +176,7 @@ export function cleanExpiredCallbacks(): void {
       callbackRegistry.delete(key);
     }
   }
-
-  // Also sweep expired pending permissions across all chats.
-  // Permissions share the same TTL as callbacks (10 minutes).
-  for (const state of chatStates.values()) {
-    for (const [permId, perm] of state.pendingPermissions) {
-      if (now - perm.timestamp > DEFAULT_CALLBACK_TTL_MS) {
-        state.pendingPermissions.delete(permId);
-      }
-    }
-  }
+  // Note: pendingPermissions are NOT swept here — they persist until
+  // explicitly deleted via approve/deny callbacks or text replies.
+  // This lets users text-reply YES/NO/ALWAYS even after button timeout.
 }

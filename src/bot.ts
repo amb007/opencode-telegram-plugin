@@ -27,9 +27,11 @@ import {
   commandsCommand,
   ocGenericCommand,
   discoverCommands,
+  restartCommand,
   setClient as setCommandsClient,
   setBaseUrl,
 } from "./handlers/commands.js";
+import { myModelsCommand, setClient as setMyModelsClient } from "./handlers/myModels.js";
 import {
   handleTextMessage,
   setClient as setMessagesClient,
@@ -111,12 +113,14 @@ export function createBot(opts: CreateBotOptions): Bot {
   bot.command("shell", shellCommand);
   bot.command("diff", diffCommand);
   bot.command("pending", pendingCommand);
+  bot.command("my_models", myModelsCommand);
   bot.command("messages", messagesCommand);
   bot.command("oc_undo", ocUndoCommand);
   bot.command("oc_redo", ocRedoCommand);
   bot.command("oc_compact", ocCompactCommand);
   bot.command("oc_share", ocShareCommand);
   bot.command("commands", commandsCommand);
+  bot.command("restart", restartCommand);
 
   // ── Dynamic /oc_* catch-all for custom OpenCode commands ──────────────
   bot.hears(/^\/oc_(\w+)(?:\s+(.*))?$/, async (ctx) => {
@@ -158,6 +162,7 @@ export function injectClient(client: OpencodeClient, baseUrl?: string): void {
   setCommandsClient(client);
   setMessagesClient(client);
   setCallbacksClient(client);
+  setMyModelsClient(client);
   if (baseUrl) setBaseUrl(baseUrl);
 }
 
@@ -186,8 +191,9 @@ export async function registerBotMenu(bot: Bot): Promise<void> {
     { command: "abort", description: "Abort current operation" },
     { command: "shell", description: "Run shell command" },
     { command: "diff", description: "Show changed files" },
-    { command: "pending", description: "List pending permissions" },
-    { command: "messages", description: "Show recent messages" },
+{ command: "pending", description: "List pending permissions" },
+  { command: "my_models", description: "Show connected + free models" },
+  { command: "messages", description: "Show recent messages" },
     { command: "oc_undo", description: "Undo last changes" },
     { command: "oc_redo", description: "Redo undone changes" },
     { command: "oc_compact", description: "Compact/summarize session" },

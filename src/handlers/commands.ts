@@ -1,7 +1,7 @@
 import type { Context } from "grammy";
 import { InlineKeyboard } from "grammy";
 import type { OpencodeClient } from "@opencode-ai/sdk/v2/client";
-import { getChatState, cleanupChatStream, registerCallback, suppressToolEvents, type SelectedModel, type EffortLevel, type CavemanLevel } from "../state/store.js";
+import { getChatState, cleanupChatStream, registerCallback, suppressToolEvents, type SelectedModel, type EffortLevel, type CavemanLevel, DEFAULT_CALLBACK_TTL_MS } from "../state/store.js";
 import {
   getActiveSessionId,
   getMode,
@@ -13,6 +13,9 @@ import { setMapping } from "../state/mapping.js";
 import { safeSend } from "../utils/safeSend.js";
 import { escapeHtml } from "../utils/format.js";
 import { logDebug } from "../utils/debug.js";
+import { chunkMessage } from "../utils/chunk.js";
+import { selectModelFromSession } from "../utils/modelSelector.js";
+import { readFileSync } from "node:fs";
 
 // ---------------------------------------------------------------------------
 // Shared constants
@@ -137,18 +140,20 @@ const HELP_TEXT = `
 /sessions    — List sessions
 
 <b>Commands</b>
-<code>!cmd</code>      — Run shell command (e.g. <code>!git status</code>)
+<code>!cmd</code> — Run shell command (e.g. <code>!git status</code>)
 /shell &lt;cmd&gt; — Run shell command
-/abort       — Abort current operation
-/diff        — Show changed files
-/messages    — Show last 5 session messages
+/abort — Abort current operation
+/restart — Restart OpenCode (resets status)
+/diff — Show changed files
+/messages — Show last 5 session messages
 
 <b>Model &amp; Effort</b>
-/model              — List available models
-/model provider/id  — Set model
-/model reset        — Reset to default
+/model — List available models
+/model provider/id — Set model
+/model reset — Reset to default
+/my_models — Show connected + free models
 /effort [low|med|high] — Set reasoning effort
-/thinking [on|off]  — Toggle thinking visibility
+/thinking — Toggle thinking visibility
 /caveman [lite|full|ultra|off] — Toggle caveman mode
 
 <b>OpenCode</b>
@@ -204,47 +209,21 @@ export async function warnIfNoModel(ctx: Context, chatId: number): Promise<void>
       const messages = (result.data as any) ?? [];
       logDebug(`warnIfNoModel: ${messages.length} messages in session ${sessionId}`);
 
-      for (const msg of messages) {
-        const info = msg?.info;
-        if (!info) continue;
-
-        if (info.role === "user" && info.model?.providerID && info.model?.modelID) {
-          const selectedModel = {
-            providerID: info.model.providerID,
-            modelID: info.model.modelID,
-            displayName: `${info.model.providerID}/${info.model.modelID}`,
-          };
-          state.selectedModel = selectedModel;
-          logDebug(`Selected user model from session: ${selectedModel.displayName}`);
-          await safeSend(() =>
-            ctx.reply(
-              `✅ Auto-selected session model: <b>${escapeHtml(selectedModel.displayName)}</b>\n\n` +
-              `Use <code>/model provider/id</code> to change.`,
-              { parse_mode: "HTML" },
-            ),
-          );
-          return;
-        }
-
-        if (info.role === "assistant" && info.providerID && info.modelID) {
-          const selectedModel = {
-            providerID: info.providerID,
-            modelID: info.modelID,
-            displayName: `${info.providerID}/${info.modelID}`,
-          };
-          state.selectedModel = selectedModel;
-          logDebug(`Selected assistant model from session: ${selectedModel.displayName}`);
-          await safeSend(() =>
-            ctx.reply(
-              `✅ Auto-selected session model: <b>${escapeHtml(selectedModel.displayName)}</b>\n\n` +
-              `Use <code>/model provider/id</code> to change.`,
-              { parse_mode: "HTML" },
-            ),
-          );
-          return;
-        }
+      const selectedModel = selectModelFromSession(messages);
+      if (selectedModel) {
+        state.selectedModel = selectedModel;
+        logDebug(`Found model from session: ${selectedModel.displayName}`);
+        await safeSend(() =>
+          ctx.reply(
+            `✅ Auto-selected session model: <b>${escapeHtml(selectedModel.displayName)}</b>\n\n` +
+            `Use <code>/model provider/id</code> to change.`,
+            { parse_mode: "HTML" },
+          ),
+        );
+        return;
+      } else {
+        logDebug(`No model found in session messages`);
       }
-      logDebug(`No model found in session messages`);
     } catch (err) {
       logDebug(`Error getting session messages: ${err}`);
     }
@@ -258,8 +237,8 @@ export async function warnIfNoModel(ctx: Context, chatId: number): Promise<void>
 
     if (defaultModelStr && typeof defaultModelStr === "string" && defaultModelStr.includes("/")) {
       const [providerID, modelID] = defaultModelStr.split("/", 2);
-      const providersResult = await getClient().config.providers();
-      const providers = (providersResult.data as any)?.providers ?? [];
+      const providersResult = await getClient().provider.list();
+      const providers = (providersResult.data as any)?.all ?? [];
       const provider = providers.find((p: any) => p.id === providerID);
       const modelExists = provider && provider.models && modelID in provider.models;
 
@@ -310,15 +289,23 @@ export async function startCommand(ctx: Context): Promise<void> {
   if (now - lastStart < 3000) return;
   startCooldown.set(chatId, now);
 
+  logDebug(`startCommand triggered for chatId=${chatId}, userId=${ctx.from?.id}, username=${ctx.from?.username}`);
+
+  // Mark as started - flag persists across restarts
+  const chatState = getChatState(chatId);
+  chatState.started = true;
+
   // Register the chat mapping (username may be undefined for users with no username)
   setMapping(chatId, { username: ctx.from?.username });
 
-  await safeSend(() =>
+  logDebug(`startCommand: sending greeting to chatId=${chatId}`);
+  const greetingSent = await safeSend(() =>
     ctx.reply(
       `OpenCode Bot 🤖\nSend a message to prompt, or /help for commands.`,
       { parse_mode: "HTML" },
     ),
   );
+  logDebug(`startCommand: greeting safeSend result: ok=${greetingSent.ok}, reason=${(greetingSent as any).reason ?? "none"}`);
 
   // Auto-attach to the most recent session when enabled (default: on)
   const autoAttach = process.env["TELEGRAM_AUTO_ATTACH"] !== "false";
@@ -596,10 +583,10 @@ export async function modelCommand(ctx: Context): Promise<void> {
 
     // Validate provider exists, but allow any model ID (favorites may not be in models list)
     try {
-      const result = await getClient().config.providers();
+      const result = await getClient().provider.list();
       const errMsg = sdkError(result as any);
       if (errMsg) throw new Error(errMsg);
-      const providers = (result.data as any)?.providers ?? [];
+      const providers = (result.data as any)?.all ?? [];
       const provider = providers.find((p: any) => p.id === providerID);
 
       if (!provider) {
@@ -646,11 +633,12 @@ export async function modelCommand(ctx: Context): Promise<void> {
 
   // /model (no args) — list available models
   try {
-    const result = await getClient().config.providers();
+    const result = await getClient().provider.list();
     const errMsg2 = sdkError(result as any);
     if (errMsg2) throw new Error(errMsg2);
-    const data = result.data;
-    const providers = (data as any)?.providers ?? [];
+    const data = result.data as any;
+    // provider.list() returns { all: Provider[], default: {...}, connected: string[] }
+    const providers = data?.all ?? [];
 
     if (providers.length === 0) {
       await safeSend(() => ctx.reply("No models configured."));
@@ -867,11 +855,17 @@ export async function cavemanCommand(ctx: Context): Promise<void> {
     return;
   }
 
-  const emoji: Record<CavemanLevel, string> = { off: "🗣️", lite: "🪶", full: "🪨", ultra: "🔥" };
-  const label: Record<CavemanLevel, string> = { off: "off", lite: "lite", full: "full", ultra: "ultra" };
-  await safeSend(() =>
-    ctx.reply(`${emoji[state.caveman]} Caveman: <b>${escapeHtml(label[state.caveman])}</b>`, { parse_mode: "HTML" }),
-  );
+   if (state.caveman === "off") {
+     await safeSend(() =>
+       ctx.reply("Talk normally again."),
+     );
+   } else {
+     const emoji: Record<CavemanLevel, string> = { off: "🗣️", lite: "🪶", full: "🪨", ultra: "🔥" };
+     const label: Record<CavemanLevel, string> = { off: "off", lite: "lite", full: "full", ultra: "ultra" };
+     await safeSend(() =>
+       ctx.reply(`${emoji[state.caveman]} Caveman: <b>${escapeHtml(label[state.caveman])}</b>`, { parse_mode: "HTML" }),
+     );
+   }
 }
 
 export async function statusCommand(ctx: Context): Promise<void> {
@@ -1100,25 +1094,64 @@ export async function pendingCommand(ctx: Context): Promise<void> {
   if (!chatId) return;
 
   const state = getChatState(chatId);
-  const pending = Array.from(state.pendingPermissions.values());
+  const now = Date.now();
 
-  if (pending.length === 0) {
+  // Separate active from expired (don't delete — user can still text-reply to expired)
+  const all = Array.from(state.pendingPermissions.values());
+  const active = all.filter((p) => now - p.timestamp <= DEFAULT_CALLBACK_TTL_MS);
+  const expired = all.filter((p) => now - p.timestamp > DEFAULT_CALLBACK_TTL_MS);
+
+  logDebug(`pendingCommand: ${active.length} active, ${expired.length} expired`);
+
+  if (all.length === 0) {
     await safeSend(() => ctx.reply("No pending permission requests."));
     return;
   }
 
-  const lines = pending.map((p, i) => {
-    const age = Math.round((Date.now() - p.timestamp) / 1000);
-    const ageStr = age < 60 ? `${age}s ago` : `${Math.round(age / 60)}m ago`;
-    return `${i + 1}. <b>${escapeHtml(p.tool)}</b> (${ageStr})\n   ${escapeHtml(p.description.slice(0, 100))}`;
-  });
+  // Send header
+  const total = active.length + expired.length;
+  const label = total === 1 ? "Permission" : "Permissions";
+  await safeSend(() => ctx.reply(`<b>Pending ${label} (${total}):</b>`, { parse_mode: "HTML" }));
 
-  await safeSend(() =>
+  // Send each permission as separate message with approve/deny buttons
+  let index = 0;
+  for (const p of active) {
+    index++;
+    const age = Math.round((now - p.timestamp) / 1000);
+    const ageStr = age < 60 ? `${age}s ago` : `${Math.round(age / 60)}m ago`;
+    const approveKey = registerCallback("pending_approve", { permissionId: p.permissionId, sessionId: p.sessionId });
+    const alwaysKey = registerCallback("pending_always", { permissionId: p.permissionId, sessionId: p.sessionId });
+    const denyKey = registerCallback("pending_deny", { permissionId: p.permissionId, sessionId: p.sessionId });
+    const keyboard = new InlineKeyboard()
+      .text("✅ Approve", approveKey)
+      .text("✅ Always", alwaysKey)
+      .text("❌ Deny", denyKey);
+    await safeSend(() =>
       ctx.reply(
-        `<b>Pending Permissions (${pending.length}):</b>\n\n${lines.join("\n\n")}`,
-        { parse_mode: "HTML" },
+        `${index}. <b>${escapeHtml(p.tool)}</b> (${ageStr})\n${escapeHtml(p.description.slice(0, 200))}`,
+        { parse_mode: "HTML", reply_markup: keyboard },
       ),
-  );
+    );
+  }
+
+  for (const p of expired) {
+    index++;
+    const age = Math.round((now - p.timestamp) / 1000);
+    const ageStr = age < 60 ? `${age}s ago` : `${Math.round(age / 60)}m ago`;
+    const approveKey = registerCallback("pending_approve", { permissionId: p.permissionId, sessionId: p.sessionId });
+    const alwaysKey = registerCallback("pending_always", { permissionId: p.permissionId, sessionId: p.sessionId });
+    const denyKey = registerCallback("pending_deny", { permissionId: p.permissionId, sessionId: p.sessionId });
+    const keyboard = new InlineKeyboard()
+      .text("✅ Approve", approveKey)
+      .text("✅ Always", alwaysKey)
+      .text("❌ Deny", denyKey);
+    await safeSend(() =>
+      ctx.reply(
+        `${index}. <b>${escapeHtml(p.tool)}</b> (${ageStr}) ⚠️ EXPIRED\n${escapeHtml(p.description.slice(0, 200))}`,
+        { parse_mode: "HTML", reply_markup: keyboard },
+      ),
+    );
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1316,9 +1349,11 @@ export async function commandsCommand(ctx: Context): Promise<void> {
       return `• <code>/oc_${escapeHtml(cmd.name)}</code>${desc}${source}`;
     });
 
-    await safeSend(() =>
-      ctx.reply(`<b>OpenCode Commands:</b>\n\n${lines.join("\n")}`, { parse_mode: "HTML" }),
-    );
+    const output = `<b>OpenCode Commands:</b>\n\n${lines.join("\n")}`;
+    const chunks = chunkMessage(output);
+    for (const chunk of chunks) {
+      await safeSend(() => ctx.reply(chunk, { parse_mode: "HTML" }));
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await safeSend(() =>
@@ -1371,5 +1406,74 @@ export async function discoverCommands(): Promise<OpenCodeCommand[]> {
     return result.data ?? [];
   } catch {
     return [];
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Restart command - kill and restart OpenCode process
+// ---------------------------------------------------------------------------
+
+export async function restartCommand(ctx: Context): Promise<void> {
+  const chatId = ctx.chat?.id;
+  if (!chatId) return;
+
+  await safeSend(() =>
+    ctx.reply(
+      `🔄 Restarting OpenCode...\n\n` +
+      `⚠️ <b>Status reset</b>: session attachment, thinking mode, caveman mode, etc.\n\n` +
+      `💡 <b>After restart</b>: Send any message or /start to auto-attach to your session.`,
+      { parse_mode: "HTML" }
+    ),
+  );
+
+  try {
+    const { exec } = await import("child_process");
+    const PID_FILE = "/tmp/opencode-wrapper.pid";
+    let killed = false;
+
+    // 1. Try exact PID from wrapper PID file
+    try {
+      const pid = parseInt(readFileSync(PID_FILE, "utf8").trim(), 10);
+      if (pid > 0) {
+        logDebug(`restartCommand: PID file found, killing exact PID ${pid}`);
+        exec(`kill -15 ${pid}`, (killErr) => {
+          if (killErr) {
+            logDebug(`restartCommand: kill PID ${pid} error: ${killErr.message}`);
+          } else {
+            logDebug(`restartCommand: killed exact PID ${pid} successfully`);
+          }
+        });
+        killed = true;
+      }
+    } catch {
+      logDebug(`restartCommand: PID file not found or invalid, falling back to awk`);
+    }
+
+    // 2. Fallback: find opencode --continue PIDs using awk
+    if (!killed) {
+      exec("ps -eo pid,command | awk '$2 == \"opencode\" && $3 == \"--continue\" {print $1}'", (err, stdout) => {
+        logDebug(`restartCommand: awk output: ${stdout}`);
+        logDebug(`restartCommand: awk error: ${err?.message || 'none'}`);
+
+        if (stdout) {
+          const pids = stdout.trim().split(/\s+/).filter(p => p);
+          logDebug(`restartCommand: found PIDs: ${pids.join(', ')}`);
+          for (const pid of pids) {
+            exec(`kill -15 ${pid}`, (killErr) => {
+              if (killErr) {
+                logDebug(`restartCommand: kill PID ${pid} error: ${killErr.message}`);
+              } else {
+                logDebug(`restartCommand: killed PID ${pid} successfully`);
+              }
+            });
+          }
+        } else {
+          logDebug(`restartCommand: no opencode --continue process found`);
+        }
+      });
+    }
+  } catch (error) {
+    logDebug(`restartCommand: import error: ${error}`);
   }
 }

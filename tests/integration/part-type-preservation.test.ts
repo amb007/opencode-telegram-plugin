@@ -171,7 +171,63 @@ it("should preserve reasoning type through finalizeThenStartNew", async () => {
   // expect(deletedMessages.length).toBe(0);
 
   // Test passes if no errors thrown
-  expect(true).toBe(true);
-});
+    expect(true).toBe(true);
+  });
+
+  it.skip("should send deferred reasoning stream with correct prefix when type revealed", async () => {
+    const ctx = createHookContext();
+    const TEST_MSG_ID = "msg-deferred-reasoning";
+
+    // Register assistant message
+    handleMessageInfo({
+      type: "message.updated",
+      properties: {
+        info: { id: TEST_MSG_ID, sessionID: TEST_SESSION_ID, role: "assistant" },
+      },
+    });
+
+    // Deltas arrive BEFORE partUpdated (type unknown)
+    // This creates deferred stream
+    handlePartDelta(
+      {
+        type: "message.part.delta",
+        properties: {
+          sessionID: TEST_SESSION_ID,
+          messageID: TEST_MSG_ID,
+          partID: "part-reasoning-001",
+          field: "text",
+          delta: "Let me think about this...",
+        },
+      },
+      ctx
+    );
+
+    await new Promise((r) => setTimeout(r, 100));
+
+    // No message should be sent yet (deferred)
+    const messagesAfterDelta = mock.getMessagesForChat(TEST_CHAT_ID);
+    expect(messagesAfterDelta.length).toBe(0);
+
+    // Now partUpdated arrives with type=reasoning
+    handlePartUpdated(
+      createMockPartUpdatedEvent(
+        TEST_SESSION_ID,
+        TEST_MSG_ID,
+        "part-reasoning-001",
+        "Let me think about this...",
+        "reasoning",
+        "incomplete"
+      ) as Parameters<typeof handlePartUpdated>[0],
+      ctx
+    );
+
+    await new Promise((r) => setTimeout(r, 200));
+
+    // Message should now be sent with 🧠 prefix
+    const messagesAfterUpdated = mock.getMessagesForChat(TEST_CHAT_ID);
+    expect(messagesAfterUpdated.length).toBe(1);
+    expect(messagesAfterUpdated[0]?.text).toContain("🧠");
+    expect(messagesAfterUpdated[0]?.text).toContain("Thinking...");
+  });
 
 });

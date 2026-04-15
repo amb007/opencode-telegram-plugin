@@ -74,14 +74,28 @@ describe("Commands", () => {
       expect(chatState.caveman).toBe("full");
     });
 
-    it("should set caveman off with /caveman off", async () => {
-      const chatState = getChatState(TEST_CHAT_ID);
-      chatState.caveman = "full";
-      mockCtx.match = "off";
+it("should set caveman off with /caveman off", async () => {
+     const chatState = getChatState(TEST_CHAT_ID);
+     chatState.caveman = "full";
+     mockCtx.match = "off";
 
-      await cavemanCommand(mockCtx);
+     await cavemanCommand(mockCtx);
 
-      expect(chatState.caveman).toBe("off");
-    });
+     expect(chatState.caveman).toBe("off");
+     expect(replies).toContain("Talk normally again.");
+   });
+
+   it("should send 'Talk normally again.' when switching to off", async () => {
+     const chatState = getChatState(TEST_CHAT_ID);
+     chatState.caveman = "lite";
+     mockCtx.match = "off";
+     replies = [];
+
+     await cavemanCommand(mockCtx);
+
+     expect(chatState.caveman).toBe("off");
+     expect(replies.length).toBe(1);
+     expect(replies[0]).toBe("Talk normally again.");
+   });
   });
 });

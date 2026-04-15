@@ -2,6 +2,8 @@
 
 Telegram bot plugin for [OpenCode](https://opencode.ai) — remote control and independent sessions from your phone.
 
+> **Note**: TUI and Telegram operate as [separate clients](ANALYSIS.md#tui-vs-telegram-sessions) with independent session attachments. See [ANALYSIS.md](ANALYSIS.md) for detailed architecture.
+
 ## Features
 
 - **Remote Control** — attach to your active TUI session, see streaming responses in real-time, send prompts, and approve/deny permission requests via inline buttons
@@ -160,8 +162,11 @@ Once the bot is running, these commands are available in Telegram:
 | `/model <provider/model-id>` | Set a specific model for this chat |
 | `/model reset` | Reset to the default model |
 | `/effort [low\|medium\|high]` | Set/show reasoning effort level |
+| `/thinking` | Toggle visibility of AI thinking/reasoning (🧠) |
+| `/caveman [off\|lite\|full\|ultra]` | Toggle caveman mode (simplified responses) |
 | `/status` | Show current connection status |
 | `/abort` | Abort the current operation |
+| `/restart` | Restart OpenCode (kills process, assumes restart loop) — [see below](#restart-loop) |
 | `/oc_undo` | Undo last message and file changes |
 | `/oc_redo` | Redo undone changes |
 | `/oc_compact` | Summarize/compact the session |
@@ -186,10 +191,14 @@ AI responses are streamed to Telegram using a state machine:
 IDLE → PENDING_SEND → SENT → EDITING → FINAL
 ```
 
+- `handlePartDelta` accumulates text only (never sends)
+- `handlePartUpdated` creates streams, sends initial message, starts edit timer
 - First chunk is sent as a new message
+- Reasoning parts get `🧠 Thinking...` prefix (when `/thinking on`)
 - Subsequent chunks edit the message in-place (throttled to avoid rate limits)
 - Long responses are automatically split into multiple messages (entity-aware HTML chunking at 4096 chars)
 - Markdown from the AI is converted to Telegram-safe HTML
+- Thinking tags are stripped from output; reasoning/text appear as separate messages
 
 ### Permissions
 
@@ -235,6 +244,81 @@ src/
     ├── safeSend.ts       # Error-classified Telegram API wrapper
     └── typing.ts         # Typing indicator manager
 ```
+
+## Restart Loop
+
+`/restart` kills the OpenCode process and relies on an **external restart loop** to bring it back. The plugin communicates with the wrapper via:
+
+- **PID file**: `/tmp/opencode-wrapper.pid` — written by the wrapper before exec, read by `/restart` to find the exact process to kill
+- **Log file**: `/tmp/opencode-wrapper.log` — wrapper debug output (optional)
+
+### Example wrapper (zsh)
+
+Save as `~/.local/bin/opencode-c`:
+
+```zsh
+#!/bin/zsh
+# OpenCode restart wrapper — keeps OpenCode running, enables `/restart`
+
+PID_FILE="/tmp/opencode-wrapper.pid"
+
+while true; do
+  # Kill old process (if any)
+  if [[ -f "$PID_FILE" ]]; then
+    kill -15 $(cat "$PID_FILE" 2>/dev/null) 2>/dev/null
+    rm -f "$PID_FILE"
+  else
+    pkill -15 -f "opencode --continue" 2>/dev/null
+  fi
+  
+  sleep 0.5
+  
+  # Clear Bun cache to avoid $bunfs errors
+  rm -rf ~/.cache/opencode/transpiler
+  
+  # Basic terminal reset
+  stty sane 2>/dev/null
+  clear 2>/dev/null
+  
+  # Launch OpenCode — writes PID for the plugin to find
+  BUN_RUNTIME_TRANSPILER_CACHE_PATH=0 sh -c '
+    echo $$ > /tmp/opencode-wrapper.pid
+    exec opencode --continue
+  '
+done
+```
+
+Then run `opencode-c` instead of `opencode --continue`. `/restart` from Telegram will now work.
+
+**Note**: Due to a known OpenCode TUI terminal cleanup bug, you may need to run `/restart` twice on macOS for the TUI to appear properly after restart.
+
+## Developer Notes
+
+### Debug Logging
+
+Set `TELEGRAM_PLUGIN_DEBUG=true` to enable verbose logging:
+
+```bash
+export TELEGRAM_PLUGIN_DEBUG=true
+opencode-c
+```
+
+Log files:
+- `/tmp/telegram-plugin-debug.log` — current session only (auto-cleared on start)
+- `/tmp/telegram-plugin-persistent.log` — survives restarts (for debugging `/restart` issues)
+- `/tmp/opencode-wrapper.log` — wrapper restart loop logs
+
+### State Files
+
+| File | Purpose |
+|------|---------|
+| `/tmp/opencode-wrapper.pid` | Current OpenCode process ID (used by `/restart`) |
+
+### Common Issues
+
+**`/restart` shows blank terminal on first try** — Known OpenCode TUI bug on macOS. Run `/restart` twice, or use the auto-restart wrapper above.
+
+**Permission buttons not responding** — Buttons expire after ~10 minutes. Use `/pending` to re-send with fresh buttons, or text-reply `YES`/`NO`/`ALWAYS`.
 
 ## License
 

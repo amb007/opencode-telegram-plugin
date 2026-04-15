@@ -1,10 +1,11 @@
 import type { Context } from "grammy";
 import type { OpencodeClient } from "@opencode-ai/sdk/v2/client";
-import { resolveCallback, getChatState } from "../state/store.js";
+import { resolveCallback, getChatState, getAllChatIds } from "../state/store.js";
 import { attachSession, startIndependentSession } from "../state/mode.js";
 import { safeSend } from "../utils/safeSend.js";
 import { escapeHtml } from "../utils/format.js";
 import { warnIfNoModel } from "./commands.js";
+import { logDebug } from "../utils/debug.js";
 
 // ---------------------------------------------------------------------------
 // Client — v2 SDK (flat parameter style)
@@ -54,9 +55,11 @@ function originalMessageText(ctx: Context): string {
  */
 export async function handleCallback(ctx: Context): Promise<void> {
   const callbackData = ctx.callbackQuery?.data;
+  logDebug(`Callback received: ${callbackData}`);
 
   // Malformed query — nothing we can do except dismiss the spinner
   if (!callbackData) {
+    logDebug("Invalid callback: missing data");
     await safeSend(() =>
       ctx.answerCallbackQuery({ text: "Invalid callback." }),
     );
@@ -65,6 +68,7 @@ export async function handleCallback(ctx: Context): Promise<void> {
 
   const chatId = ctx.chat?.id;
   if (!chatId) {
+    logDebug("Invalid callback: unknown chat");
     await safeSend(() =>
       ctx.answerCallbackQuery({ text: "Unknown chat." }),
     );
@@ -74,6 +78,7 @@ export async function handleCallback(ctx: Context): Promise<void> {
   // Resolve the opaque key back to its action + data payload
   const entry = resolveCallback(callbackData);
   if (!entry) {
+    logDebug(`Callback not found: ${callbackData}`);
     await safeSend(() =>
       ctx.answerCallbackQuery({
         text: "⏰ This button has expired. Please repeat the command.",
@@ -83,6 +88,8 @@ export async function handleCallback(ctx: Context): Promise<void> {
     return;
   }
 
+  logDebug(`Callback resolved: action=${entry.action}`);
+
   try {
     switch (entry.action) {
       // ----------------------------------------------------------------
@@ -90,7 +97,9 @@ export async function handleCallback(ctx: Context): Promise<void> {
       // ----------------------------------------------------------------
       case "perm_approve": {
         const { sessionId, permissionId } = entry.data;
+        logDebug(`perm_approve: session=${sessionId} perm=${permissionId}`);
         if (!sessionId || !permissionId) {
+          logDebug("Invalid callback data: missing sessionId or permissionId");
           await safeSend(() =>
             ctx.answerCallbackQuery({ text: "Invalid callback data." }),
           );
@@ -103,7 +112,10 @@ export async function handleCallback(ctx: Context): Promise<void> {
           response: "once",
         });
 
-        getChatState(chatId).pendingPermissions.delete(permissionId);
+for (const cid of getAllChatIds()) {
+    getChatState(cid).pendingPermissions.delete(permissionId);
+  }
+  logDebug("Permission approved (once)");
         await safeSend(() => ctx.answerCallbackQuery({ text: "✅ Approved" }));
         await safeEditText(
           ctx,
@@ -117,7 +129,9 @@ export async function handleCallback(ctx: Context): Promise<void> {
       // ----------------------------------------------------------------
       case "perm_always": {
         const { sessionId, permissionId } = entry.data;
+        logDebug(`perm_always: session=${sessionId} perm=${permissionId}`);
         if (!sessionId || !permissionId) {
+          logDebug("Invalid callback data: missing sessionId or permissionId");
           await safeSend(() =>
             ctx.answerCallbackQuery({ text: "Invalid callback data." }),
           );
@@ -130,7 +144,10 @@ export async function handleCallback(ctx: Context): Promise<void> {
           response: "always",
         });
 
-        getChatState(chatId).pendingPermissions.delete(permissionId);
+for (const cid of getAllChatIds()) {
+    getChatState(cid).pendingPermissions.delete(permissionId);
+  }
+  logDebug("Permission approved (always)");
         await safeSend(() => ctx.answerCallbackQuery({ text: "✅ Always Allowed" }));
         await safeEditText(
           ctx,
@@ -144,7 +161,9 @@ export async function handleCallback(ctx: Context): Promise<void> {
       // ----------------------------------------------------------------
       case "perm_deny": {
         const { sessionId, permissionId } = entry.data;
+        logDebug(`perm_deny: session=${sessionId} perm=${permissionId}`);
         if (!sessionId || !permissionId) {
+          logDebug("Invalid callback data: missing sessionId or permissionId");
           await safeSend(() =>
             ctx.answerCallbackQuery({ text: "Invalid callback data." }),
           );
@@ -157,11 +176,15 @@ export async function handleCallback(ctx: Context): Promise<void> {
             permissionID: permissionId,
             response: "reject",
           });
-        } catch {
+        } catch (err) {
+          logDebug(`perm_deny error: ${err}`);
           // SDK may not support explicit deny — fall through silently
         }
 
-        getChatState(chatId).pendingPermissions.delete(permissionId);
+for (const cid of getAllChatIds()) {
+    getChatState(cid).pendingPermissions.delete(permissionId);
+  }
+  logDebug("Permission denied");
         await safeSend(() => ctx.answerCallbackQuery({ text: "❌ Denied" }));
         await safeEditText(
           ctx,
@@ -175,7 +198,9 @@ export async function handleCallback(ctx: Context): Promise<void> {
       // ----------------------------------------------------------------
       case "attach_session": {
         const { sessionId } = entry.data;
+        logDebug(`attach_session: ${sessionId}`);
         if (!sessionId) {
+          logDebug("Invalid callback data: missing sessionId");
           await safeSend(() =>
             ctx.answerCallbackQuery({ text: "Invalid session ID." }),
           );
@@ -183,6 +208,7 @@ export async function handleCallback(ctx: Context): Promise<void> {
         }
 
         attachSession(chatId, sessionId);
+        logDebug(`Session attached: ${sessionId}`);
 
         await safeSend(() =>
           ctx.answerCallbackQuery({ text: "✅ Attached!" }),
@@ -192,6 +218,55 @@ export async function handleCallback(ctx: Context): Promise<void> {
           `✅ Attached to session:\n<code>${escapeHtml(sessionId)}</code>`,
         );
         await warnIfNoModel(ctx, chatId);
+        break;
+      }
+
+      // ----------------------------------------------------------------
+      // /pending approval handlers — re-send buttons for each permission
+      // ----------------------------------------------------------------
+      case "pending_approve":
+      case "pending_always":
+      case "pending_deny": {
+        const { sessionId, permissionId } = entry.data;
+        logDebug(`${entry.action}: session=${sessionId} perm=${permissionId}`);
+        if (!sessionId || !permissionId) {
+          logDebug("Invalid callback data: missing sessionId or permissionId");
+          await safeSend(() => ctx.answerCallbackQuery({ text: "Invalid data." }));
+          return;
+        }
+        const response = entry.action === "pending_deny" ? "reject" : entry.action === "pending_always" ? "always" : "once";
+        try {
+          const result = await getClient().permission.respond({ sessionID: sessionId, permissionID: permissionId, response });
+          // Check if SDK error (permission already resolved in TUI)
+          const sdkErr = (result as any)?.error;
+          if (sdkErr) {
+            const errMsg = typeof sdkErr === "string" ? sdkErr : sdkErr?.message ?? sdkErr?.code ?? "";
+            logDebug(`${entry.action} SDK error: ${errMsg}`);
+            if (/already|resolved|not found|invalid/i.test(errMsg)) {
+              // Permission was resolved in TUI — clean up local map
+              logDebug(`Permission ${permissionId} already resolved in TUI, cleaning up`);
+              for (const cid of getAllChatIds()) {
+                getChatState(cid).pendingPermissions.delete(permissionId);
+              }
+              await safeSend(() => ctx.answerCallbackQuery({ text: "⏰ Already resolved in TUI" }));
+              await safeEditText(ctx, `${escapeHtml(originalMessageText(ctx))}\n\n<i>Resolved in TUI</i>`);
+              break;
+            }
+            throw new Error(errMsg);
+          }
+          // Delete from all chats' pendingPermissions
+          for (const cid of getAllChatIds()) {
+            getChatState(cid).pendingPermissions.delete(permissionId);
+          }
+          const label = response === "reject" ? "❌ Denied" : response === "always" ? "✅ Always Allowed" : "✅ Approved";
+          logDebug(`Permission ${entry.action} success: ${label}`);
+          await safeSend(() => ctx.answerCallbackQuery({ text: label }));
+          await safeEditText(ctx, `${escapeHtml(originalMessageText(ctx))}\n\n<b>${label}</b>`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logDebug(`${entry.action} error: ${msg}`);
+          await safeSend(() => ctx.answerCallbackQuery({ text: `❌ Failed: ${msg.slice(0, 190)}`, show_alert: true }));
+        }
         break;
       }
 
@@ -212,6 +287,7 @@ export async function handleCallback(ctx: Context): Promise<void> {
       // Unknown action
       // ----------------------------------------------------------------
       default: {
+        logDebug(`Unknown callback action: ${entry.action}`);
         await safeSend(() =>
           ctx.answerCallbackQuery({ text: "Unknown action." }),
         );

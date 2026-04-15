@@ -12,6 +12,7 @@ export interface TelegramConfig {
   allowedUsers: string | null;
   editIntervalMs: number | null;
   autoAttach: boolean | null;
+  lastSessionId: string | null;
 }
 
 type ConfigKey = keyof TelegramConfig;
@@ -40,14 +41,15 @@ export function readConfigFile(): Partial<TelegramConfig> {
     if (parsed === null || typeof parsed !== "object") return {};
     const obj = parsed as Record<string, unknown>;
 
-    const result: Partial<TelegramConfig> = {};
-    if (typeof obj.botToken === "string") result.botToken = obj.botToken;
-    if (typeof obj.allowedUsers === "string") result.allowedUsers = obj.allowedUsers;
-    if (typeof obj.editIntervalMs === "number" && Number.isFinite(obj.editIntervalMs)) {
-      result.editIntervalMs = obj.editIntervalMs;
-    }
-    if (typeof obj.autoAttach === "boolean") result.autoAttach = obj.autoAttach;
-    return result;
+  const result: Partial<TelegramConfig> = {};
+  if (typeof obj.botToken === "string") result.botToken = obj.botToken;
+  if (typeof obj.allowedUsers === "string") result.allowedUsers = obj.allowedUsers;
+  if (typeof obj.editIntervalMs === "number" && Number.isFinite(obj.editIntervalMs)) {
+    result.editIntervalMs = obj.editIntervalMs;
+  }
+  if (typeof obj.autoAttach === "boolean") result.autoAttach = obj.autoAttach;
+  if (typeof obj.lastSessionId === "string") result.lastSessionId = obj.lastSessionId;
+  return result;
   } catch {
     return {};
   }
